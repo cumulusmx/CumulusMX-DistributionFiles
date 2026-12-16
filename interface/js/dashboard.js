@@ -1,4 +1,4 @@
-// Last modified: 2026/06/02 10:14:08
+// Last modified: 2026/12/15 20:15:23
 
 // Configuration section
 let updateInterval = 3;   // update interval in seconds, if Ajax updating is used
@@ -178,8 +178,8 @@ $(document).ready(function () {
                         }
 
                         // upgrade?
-                        if (alarm.Id == 'AlarmUpgrade') {
-                            $(alarmtag).parent().wrap('<a href="https://cumulus.hosiene.co.uk/viewtopic.php?f=40&t=17887&start=9999#bottom" target="_blank"></a>');
+                        if (alarm.id == 'AlarmUpgrade') {
+                            $(alarmtag).parent().wrap('<a href="https://cumulus.hosiene.co.uk/viewtopic.php?t=24075&sd=a&start=9999#bottom" target="_blank"></a>');
                         } else {
                             $(alarmtag).on("click", function () {
                                 log("User clicked: " + $(this)[0].id);

@@ -1,5 +1,5 @@
 <?php
-$last_Modified="2026/11/13 15:26:23";
+$last_Modified="2026/12/12 12:26:59";
 /*
 ******** PHP Upload script for Cumulus MX ********
 
@@ -19,6 +19,10 @@ $secret = 'change_this_to_the_value_in_CMX';
 // Setting this to false allows the script to attempt to write anywhere in your filesystem that it has permission
 $limitPath = true;
 
+// blockScripts: prevents the upload of server-side script/config files (.php, .phtml, .htaccess, .user.ini etc)
+// Cumulus MX never needs to upload these, so only set this to false if you upload your own PHP files via Extra Files
+$blockScripts = true;
+
 // logs additional information to the responses sent back to CMX, do not enable unless asked
 $debug = false;
 
@@ -27,17 +31,25 @@ $debug = false;
 // *** DO NOT CHANGE ANYTHING BELOW HERE ***
 // *****************************************
 
+// Maximum size of the data we accept, both as received and after decompression (10 MB)
+const MAX_DATA_SIZE = 10485760;
+
 ob_start();
+
+set_exception_handler(function($ex) {
+    global $debug;
+    echo "\nException occurred!\n";
+    if ($debug) {
+        echo $ex->getMessage(), "\n";
+    }
+    exitCode(500);
+});
+
+// make sure relative paths are resolved against the folder this script lives in
+chdir(__DIR__);
 
 if ($secret === 'change_this_to_the_value_in_CMX') {
     exitCode(500, 'You must change the default secret');
-}
-
-if ($debug) {
-    foreach ($_SERVER as $name => $value) {
-        echo $name, ': ', $value, "\n";
-    }
-    echo 'CWD = '.getcwd()."\n";
 }
 
 // first check for GET/POST
@@ -62,8 +74,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET' && !isset($_SERVER["HTTP_DATA"])) {
     exitCode(500, 'Error: Must use GET or POST method');
 }
 
+// All our responses are plain text - stops any echoed header values being interpreted as HTML
+header('Content-Type: text/plain; charset=utf-8');
+
 // ---------------------------------------------------------------
 // Get all the mandatory data we need from the POST message
+// Nothing in this section touches the file system - we have not
+// authenticated the request yet
 // ---------------------------------------------------------------
 
 // We need a timestamp to check the signature and validity
@@ -78,6 +95,12 @@ if ($rawTsHeader === null || trim((string)$rawTsHeader) === '') {
 
 $requestTime = (int)trim((string)$rawTsHeader);
 
+// The signature to test
+$signatureSent = getHeader('HTTP_SIGNATURE');
+if ($signatureSent === null) {
+    exitCode(422, 'Error: No signature supplied');
+}
+
 if (abs($receivedTime - $requestTime) > 20) {
     $msg = "Error: TimeStamp is out of date\n" .
         "Data TS   = $requestTime\n" .
@@ -85,46 +108,19 @@ if (abs($receivedTime - $requestTime) > 20) {
     exitCode(422, $msg);
 }
 
-// The signature to test
-$signatureSent = getHeader('HTTP_SIGNATURE');
-if ($signatureSent === null) {
-    exitCode(422, 'Error: No signature supplied');
+$name = getHeader('HTTP_FILE');
+if ($name === null || $name === '') {
+    exitCode(422, 'Error: No filename');
 }
 
-$name = getHeader('HTTP_FILE');
-if ($name !== null) {
-    // first check if the file is escaping our local folder structure
-    $name_dir = pathinfo($name)['dirname'];
-    if ($limitPath) {
-        $name_fullpath = resolvePath($name_dir);
-        $cwd = getcwd();
+// check the file name is acceptable - a purely textual check, no file system changes
+if (($err = checkFileName($name)) !== null) {
+    exitCode(422, $err);
+}
 
-        if (substr($name_fullpath, 0, strlen($cwd)) !== $cwd) {
-            exitCode(500, 'Error: Attempting to escape local folder structure');
-        }
-    }
-
-    // check if the path exists
-    if (!is_dir($name_dir)) {
-        // try an create it
-        echo "Creating folder $name_dir\n";
-        if (!mkdir($name_dir, 0777, true)) {
-            exitCode(500, "Error: Cannot create required path $name_dir");
-        }
-    }
-
-    // if the file exists, check the file is writable
-    if (file_exists($name)) {
-        if (!is_writable($name)) {
-            exitCode(500, "Error: Target file $name is not writable by this user " . shell_exec('whoami'));
-        }
-    } else {
-        if (!touch($name)) {
-            exitCode(500, "Error: Cannot create the target file $name with this user " . shell_exec('whoami'));
-        }
-    }
-} else {
-    exitCode(422, 'Error: No filename');
+$binary = getHeader('HTTP_BINARY');
+if ($binary !== '0' && $binary !== '1') {
+    exitCode(422, "Error: Invalid header BINARY = $binary");
 }
 
 // Now what are we doing with the file?
@@ -154,11 +150,11 @@ if ($action === 'append' && $fileType === 'json') {
 
 // If appending to a log file, get the expected existing file length (in lines)
 if ($action === 'append' && $fileType === 'logfile') {
-    if (isset($_SERVER['HTTP_LINECOUNT'])) {
-        $linecount = (int)$_SERVER['HTTP_LINECOUNT'];
-    } else {
+    $linecountHeader = getHeader('HTTP_LINECOUNT');
+    if ($linecountHeader === null) {
         exitCode(422, 'Error: No line count for appending to log file');
     }
+    $linecount = (int)$linecountHeader;
 }
 
 $utf8 = getHeader('HTTP_UTF8', '1');
@@ -167,25 +163,27 @@ if ($utf8 != '0' && $utf8 != '1') {
     $utf8 = '1';
 }
 
-$binary = getHeader('HTTP_BINARY');
-if ($binary !== '0' && $binary !== '1') {
-    exitCode(422, "Error: Invalid header BINARY = $binary");
-}
-
+// Get the data
 if ($_SERVER['REQUEST_METHOD'] === 'GET') {
     $data = getHeader('HTTP_DATA');
     if ($data === null) {
         exitCode(422, 'Error: No data sent');
     }
     // ALL (binary and text) GET data is encoded, only decode text before signature check
-    if (!$binary) {
-        $data =  base64_decode($data);
+    if ($binary === '0') {
+        $data = base64_decode($data);
+        if ($data === false) {
+            exitCode(422, 'Error: Invalid base64 data');
+        }
     }
 } else {
-    $data = file_get_contents('php://input');
+    // First check we are not being bombed with a load of data - read at most one byte over the limit
+    $data = file_get_contents('php://input', false, null, 0, MAX_DATA_SIZE + 1);
 
-    if (strlen($data) == 0) {
+    if ($data === false || strlen($data) == 0) {
         exitCode(422, 'Error: No data sent');
+    } elseif (strlen($data) > MAX_DATA_SIZE) {
+        exitCode(413, 'Error: Data size too large');
     }
 
     $contentEncoding = getHeader('HTTP_CONTENT_ENCODING');
@@ -193,38 +191,83 @@ if ($_SERVER['REQUEST_METHOD'] === 'GET') {
         if ($contentEncoding == 'br') {
             if (function_exists('brotli_uncompress')) {
                 echo "Decompressing Brotli data\n";
-                $data = brotli_uncompress($data);
+                $data = @brotli_uncompress($data, MAX_DATA_SIZE);
             } else {
                 exitCode(500, 'Error: Brotli encoding requested but brotli extension is missing');
             }
         } elseif ($contentEncoding == 'gzip') {
             echo "Unzipping data\n";
-            $data = gzdecode($data);
+            $data = @gzdecode($data, MAX_DATA_SIZE);
         } elseif ($contentEncoding == 'deflate') {
             echo "Inflating data\n";
-            $data = gzinflate($data);
+            $data = @gzinflate($data, MAX_DATA_SIZE);
+        }
+
+        if ($data === false) {
+            exitCode(422, 'Error: Failed to decompress the data, or the decompressed data is too large');
+        } elseif (strlen($data) > MAX_DATA_SIZE) {
+            exitCode(413, 'Error: Decompressed data size too large');
         }
     }
 }
 
-if ($debug) {
-    echo "Data received: " . substr($data, 0, 500) ."\n";
+// ---------------------------------------------------------------
+// Now we can check the signature sent matches what we calculate
+// ---------------------------------------------------------------
+$ourSignature = CalculateSignature($secret, $requestTime . $name . $data);
+if (!hash_equals($ourSignature, (string)$signatureSent)) {
+    $msg = 'Error: Invalid signature';
+    if ($debug) {
+        // NEVER include our calculated signature in the response
+        $msg .= "\nReceived Sig   = $signatureSent\n" .
+            "Signature data = " . $requestTime . $name . substr($data, 0, 50);
+    }
+    exitCode(422, $msg);
 }
 
 // ---------------------------------------------------------------
-// Check the signature sent matches what we calculate
+// The request is authenticated from here on
 // ---------------------------------------------------------------
-$ourSignature = CalculateSignature($secret, $requestTime . $name . $data);
-if ($signatureSent != $ourSignature) {
-    $msg = "Error: Invalid signature\n" .
-        "Received Sig   = $signatureSent\n" .
-        "Calculated Sig = $ourSignature\n" .
-        "Calculated sig data = " . $requestTime . $name . substr($data, 0, 50);
-    exitCode(422, $msg);
+
+if ($debug) {
+    foreach ($_SERVER as $key => $value) {
+        echo $key, ': ', is_scalar($value) ? $value : json_encode($value), "\n";
+    }
+    echo 'CWD = '.getcwd()."\n";
+    echo "Data received: " . substr($data, 0, 500) ."\n";
+}
+
+// check the target path exists, create it if required
+$name_dir = pathinfo($name)['dirname'];
+if (!is_dir($name_dir)) {
+    // try an create it
+    echo "Creating folder $name_dir\n";
+    if (!mkdir($name_dir, 0755, true)) {
+        exitCode(500, "Error: Cannot create required path $name_dir");
+    }
+}
+
+// now the folder exists, re-check the real path (catches symlinks) is still inside our folder structure
+if ($limitPath && !isInsideScriptDir(realpath($name_dir))) {
+    exitCode(500, 'Error: Attempting to escape local folder structure');
+}
+
+// if the file exists, check the file is writable
+if (file_exists($name)) {
+    if (!is_writable($name)) {
+        exitCode(500, "Error: Target file $name is not writable by this user " . currentUser());
+    }
+} else {
+    if (!touch($name)) {
+        exitCode(500, "Error: Cannot create the target file $name with this user " . currentUser());
+    }
 }
 
 // change encoding if required
 if ($utf8 == '0') {
+    if (!function_exists('mb_convert_encoding')) {
+        exitCode(500, 'Error: ISO-8859-1 encoding requested but the PHP mbstring extension is missing');
+    }
     $data = mb_convert_encoding($data, "ISO-8859-1", "UTF-8");
 }
 
@@ -232,11 +275,14 @@ if ($utf8 == '0') {
 // Finally, do the processing
 // ---------------------------------------------------------------
 
+// only one upload at a time to any given file - held until the script exits
+$lockHandle = AcquireLock($name);
+
 if ($action === 'replace') {
     // do we need to decode a base64 string back to binary data
     echo 'Opening ' . ($binary == '1' ? 'binary' : 'text') . " file $name for replacement\n";
     // Binary POST data is encoded - we send it as text/plain
-    if ($binary) {
+    if ($binary === '1') {
         $data =  base64_decode($data);
     }
     WriteFile($name, $data, $binary == '1');
@@ -261,13 +307,75 @@ function getHeader(string $headerName, $default = null) {
     return $_SERVER[$headerName] ?? $default;
 }
 
+// Textual checks on the requested file name, returns an error message or null if OK
+function checkFileName(string $name) {
+    global $limitPath, $blockScripts;
+
+    if (strpos($name, "\0") !== false) {
+        return 'Error: Invalid file name';
+    }
+
+    $normalised = str_replace('\\', '/', $name);
+
+    if ($blockScripts) {
+        $base = strtolower(basename($normalised));
+        // block executable script extensions anywhere in the name (eg x.php.txt can execute on some Apache configs)
+        if (preg_match('/\.(php\d*|phtml|pht|phar|phps|cgi|pl|py|asp|aspx|shtml)(\.|$)/', $base) ||
+            in_array($base, ['.htaccess', '.htpasswd', '.user.ini', 'php.ini', 'web.config'], true)) {
+            return "Error: Uploading this type of file is not permitted - $name";
+        }
+    }
+
+    if ($limitPath) {
+        // no parent folder references allowed
+        if (in_array('..', explode('/', $normalised), true)) {
+            return 'Error: Attempting to escape local folder structure';
+        }
+
+        // with no '..' segments, the non-existent tail of the path cannot escape,
+        // so resolving the existing part is sufficient
+        if (!isInsideScriptDir(resolvePath(pathinfo($name)['dirname']))) {
+            return 'Error: Attempting to escape local folder structure';
+        }
+    }
+
+    return null;
+}
+
+// Is the given full path the script folder, or below it?
+function isInsideScriptDir($path) {
+    if ($path === false || $path === null) {
+        return false;
+    }
+
+    $base = rtrim(__DIR__, '/\\');
+    $path = rtrim($path, '/\\');
+
+    if (PHP_OS_FAMILY === 'Windows') {
+        $base = strtolower(str_replace('/', '\\', $base));
+        $path = strtolower(str_replace('/', '\\', $path));
+    }
+
+    return $path === $base || strncmp($path, $base . DIRECTORY_SEPARATOR, strlen($base) + 1) === 0;
+}
+
+function currentUser() {
+    if (function_exists('posix_geteuid') && function_exists('posix_getpwuid')) {
+        $info = posix_getpwuid(posix_geteuid());
+        if ($info !== false) {
+            return $info['name'];
+        }
+    }
+    return get_current_user();
+}
+
 function AppendJsondata() {
     global $data, $name, $debug, $oldestTs;
 
     // first check we have some data to append!
     $dataObj = json_decode($data, false);
 
-    if (is_null($dataObj) || count(get_object_vars($dataObj)) == 0) {
+    if (!is_object($dataObj) || count(get_object_vars($dataObj)) == 0) {
         if (!$debug){
             echo "Received data: $data\n";
         }
@@ -283,16 +391,17 @@ function AppendJsondata() {
         exitCode(200);
     }
 
-    // open the target file for reading
-    if (!$outFile = fopen($name, 'r')) {
-        exitCode(500, "Failed to open file $name");
+    // read the whole target file - not just the first line, in case it has been reformatted
+    $existing = file_get_contents($name);
+    if ($existing === false) {
+        exitCode(500, "Failed to read file $name");
     }
 
-    $fileObj = json_decode(fgets($outFile), false);
-    fclose($outFile);
+    $fileObj = json_decode($existing, false);
+    $existing = null;
 
     // no valid data in the dest file
-    if (is_null($fileObj)) {
+    if (!is_object($fileObj)) {
         echo "No valid JSON data in - $name\n";
         echo "Writing data as a new file\n";
         WriteFile($name, $data);
@@ -305,68 +414,87 @@ function AppendJsondata() {
         echo "\n";
     }
 
-    $firstNewKey = key((array)$dataObj);
-    $lastNewTs = end($dataObj->$firstNewKey)[0];
+    // latest timestamp across all the series, so an empty first series does not break the check
+    $lastNewTs = LastTimestamp($dataObj);
     if ($debug) {
         echo "Last timestamp in data = $lastNewTs\n";
     }
+    if ($lastNewTs === null) {
+        exitCode(400, 'Error: No timestamped data in the received data');
+    }
 
-    $lastExistingKey = key((array)$fileObj);
-    $lastExistingTs = end($fileObj->$lastExistingKey)[0];
+    $lastExistingTs = LastTimestamp($fileObj);
     if ($debug) {
         echo "Last timestamp in file  = $lastExistingTs\n";
     }
 
-    if ($lastExistingTs >= $lastNewTs) {
+    if ($lastExistingTs !== null && $lastExistingTs >= $lastNewTs) {
         echo "\n";
         exitCode(406, "Error: There is no new data in the upload. Last new [$lastNewTs], last existing data [$lastExistingTs]");
     }
 
     // remove the old data
     foreach ($fileObj as $key => $val) {
-        if (is_null($val)) {
+        if (!is_array($val)) {
             continue;
         }
 
-        // $val format is [[ts,val],[ts,val]...]
-        if ($debug) {
-            echo "Processing entry: $key\n";
+        // $val format is [[ts,val],[ts,val]...] in time order, so find the first entry we keep
+        $count = count($val);
+        $first = 0;
+        while ($first < $count && is_array($val[$first]) && isset($val[$first][0]) && $val[$first][0] < $oldestTs) {
+            $first++;
         }
 
-        $arr = $val;
+        if ($debug) {
+            echo "Processing entry: $key - removing $first old entries\n";
+        }
 
-        do {
-            if (sizeof($arr) > 0 && $arr[0][0] < $oldestTs) {
-                if ($debug) {
-                    echo "Removing entry $key - ".$arr[0][0]."\n";
-                }
-                array_shift($arr);
-            } else {
-                break;
-            }
-        } while(true);
-
-        $fileObj->$key = $arr;
+        if ($first > 0) {
+            $fileObj->$key = array_slice($val, $first);
+        }
     }
 
     // append the new data
     foreach ($dataObj as $key => $val) {
-        if (is_null($val)) {
+        if (!is_array($val) || count($val) == 0) {
             continue;
         }
 
-        if (sizeof($val) > 0) {
-            if ($debug) {
-                echo "Appending new data: $key - " . json_encode($val) . "\n";
-            }
-
-            $fileObj->$key = array_merge($fileObj->$key,  $val);
+        if ($debug) {
+            echo "Appending new data: $key - " . json_encode($val) . "\n";
         }
+
+        // the series may not exist in the file yet
+        $existingVal = (isset($fileObj->$key) && is_array($fileObj->$key)) ? $fileObj->$key : [];
+        $fileObj->$key = array_merge($existingVal, $val);
     }
 
     // write the file back again
+    $json = json_encode($fileObj);
+    if ($json === false) {
+        exitCode(500, 'Error: Failed to encode the JSON data - ' . json_last_error_msg());
+    }
+
     echo "Appending text file $name\n";
-    WriteFile($name, json_encode($fileObj));
+    WriteFile($name, $json);
+}
+
+// Returns the latest timestamp across all the [[ts,val],...] series in the object, or null if there are none
+function LastTimestamp($obj) {
+    $latest = null;
+    foreach ($obj as $val) {
+        if (!is_array($val) || count($val) == 0) {
+            continue;
+        }
+        $last = end($val);
+        if (is_array($last) && isset($last[0]) && is_numeric($last[0])) {
+            if ($latest === null || $last[0] > $latest) {
+                $latest = $last[0];
+            }
+        }
+    }
+    return $latest;
 }
 
 function AppendLogData() {
@@ -402,77 +530,108 @@ function CalculateSignature($secret, $data) {
     return hash_hmac('sha256', $data, $secret, false);
 }
 
+// Writes the file atomically: the content goes to a temporary file in the same folder, which is then
+// renamed over the target, so web clients never see an empty or half written file.
+// Falls back to a direct (locked) write if the temp file/rename is not possible, eg the folder is not writable
 function WriteFile($filename, $content, $binary=false) {
-        // open the target file for writing
-        $mode = 'w' . ($binary ? 'b': '');
+    if (!is_string($content)) {
+        exitCode(500, "Error: No valid content to write to $filename");
+    }
 
-        $outFile = fopen($filename, $mode) or die("Cannot create file $filename with mode $mode");
-        if (!$outFile) {
-            echo "Failed to open file $filename - mode $mode";
-            http_response_code(500);
-            exit;
-        }
+    echo 'Writing ' . ($binary ? 'binary': 'text') . " file $filename\n";
 
-        echo 'Writing ' . ($binary ? 'binary': 'text') . " file $filename\n";
+    $len = strlen($content);
+    $tmp = dirname($filename) . DIRECTORY_SEPARATOR . '.' . basename($filename) . '.' . bin2hex(random_bytes(6)) . '.tmp';
 
-        if (fwrite($outFile, $content) == FALSE) {
-            echo "Write failed";
-            http_response_code(500);
-        } else {
+    if (@file_put_contents($tmp, $content) === $len) {
+        // keep the permissions of the existing file
+        $perms = file_exists($filename) ? (fileperms($filename) & 0777) : (0666 & ~umask());
+        @chmod($tmp, $perms);
+
+        if (@rename($tmp, $filename)) {
             echo 'Write complete';
+            return;
         }
+    }
+    @unlink($tmp);
 
-        fclose($outFile);
+    // fallback to writing the file in place
+    $written = file_put_contents($filename, $content, LOCK_EX);
+    if ($written !== $len) {
+        exitCode(500, "Error: Write failed for file $filename");
+    }
+
+    echo 'Write complete';
 }
 
 function AppendFile($filename, $content) {
-    // open the target file for appending
-    $mode = 'a';
-
-    $outFile = fopen($filename, $mode) or die("Cannot open file $filename with mode $mode");
-    if (!$outFile) {
-        echo "Failed to open file $filename - mode $mode";
-        http_response_code(500);
-        exit;
-    }
-
     echo "Writing text file $filename\n";
 
-    if (fwrite($outFile, $content) == FALSE) {
-        echo "Write failed";
-        http_response_code(500);
-    } else {
-        echo 'Write complete';
+    $written = file_put_contents($filename, $content, FILE_APPEND | LOCK_EX);
+    if ($written !== strlen($content)) {
+        exitCode(500, "Error: Append failed for file $filename");
     }
 
-    fclose($outFile);
+    echo 'Write complete';
 }
 
-set_exception_handler(function($ex) {
-    echo "\nException occurred!\n\n";
-    echo print_r($ex);
-    exitCode(500);
-});
+// Serialises uploads to the same file, so concurrent read-modify-write appends cannot lose data.
+// Uses a lock file in the system temp folder so nothing extra appears in the web folders.
+// The lock is released automatically when the request ends. If no lock file can be created
+// (eg open_basedir restrictions) we carry on without one.
+function AcquireLock($filename) {
+    $key = realpath($filename);
+    if ($key === false) {
+        $key = __DIR__ . DIRECTORY_SEPARATOR . $filename;
+    }
+    if (PHP_OS_FAMILY === 'Windows') {
+        $key = strtolower($key);
+    }
+
+    $lockPath = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'cmxupload_' . md5($key) . '.lock';
+    $fh = @fopen($lockPath, 'c');
+    if ($fh === false) {
+        return null;
+    }
+    if (!flock($fh, LOCK_EX)) {
+        fclose($fh);
+        return null;
+    }
+    return $fh;
+}
 
 function resolvePath($path) {
     if(DIRECTORY_SEPARATOR !== '/') {
         $path = str_replace(DIRECTORY_SEPARATOR, '/', $path);
     }
-    $search = explode('/', $path);
-    $search = array_filter($search, function($part) {
-        return $part !== '.';
-    });
+
+    // separate any root/drive prefix, so an absolute path is never resolved relative to our folder
+    // (realpath('') or realpath('C:') return the current folder)
+    $prefix = '';
+    if (preg_match('#^([A-Za-z]:)?/#', $path, $m) || preg_match('#^[A-Za-z]:#', $path, $m)) {
+        $prefix = rtrim($m[0], '/') . '/';
+        $path = substr($path, strlen($m[0]));
+    }
+
+    $search = array_values(array_filter(explode('/', $path), function($part) {
+        return $part !== '' && $part !== '.';
+    }));
     $append = array();
     $match = false;
     while(count($search) > 0) {
-        $match = realpath(implode('/', $search));
+        $match = realpath($prefix . implode('/', $search));
         if($match !== false) {
             break;
         }
         array_unshift($append, array_pop($search));
     };
     if($match === false) {
-        $match = getcwd();
+        // nothing resolved - for an absolute path start from the root, otherwise from our folder
+        $match = $prefix !== '' ? realpath($prefix) : __DIR__;
+        if ($match === false) {
+            return false;
+        }
+        $match = rtrim($match, '/\\');
     }
     if(count($append) > 0) {
         $match .= DIRECTORY_SEPARATOR . implode(DIRECTORY_SEPARATOR, $append);
